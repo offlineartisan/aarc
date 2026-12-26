@@ -1,7 +1,7 @@
 use std::marker::PhantomData;
 use std::ptr::{eq, null, null_mut, NonNull};
 use std::sync::atomic::AtomicPtr;
-use std::sync::atomic::Ordering::SeqCst;
+use std::sync::atomic::Ordering::{Release, SeqCst};
 
 use crate::smart_ptrs::{find_inner_ptr, ArcInner, Guard, CTX};
 use crate::Arc;
@@ -63,7 +63,7 @@ impl<T: 'static> AtomicArc<T> {
     /// Loads a [`Guard`], which allows the pointed-to value to be accessed. `None` indicates that
     /// the inner atomic pointer is null.
     pub fn load(&self) -> Option<Guard<'static, T>> {
-        let guard = CTX.with_borrow(|ctx| ctx.load(&self.ptr, 1))?;
+        let guard = CTX.with(|ctx| ctx.load(&self.ptr, 1))?;
         Some(Guard { guard })
     }
 
@@ -125,7 +125,7 @@ impl<T: 'static> CompareExchange<T, &Guard<'static, T>> for AtomicArc<T> {
                 Err(actual) => {
                     if let Some(ptr) = NonNull::new(actual) {
                         let mut opt = None;
-                        let loaded = CTX.with_borrow(|ctx| ctx.protect(&self.ptr, ptr, 1));
+                        let loaded = CTX.with(|ctx| ctx.protect(&self.ptr, ptr, 1));
                         if let Some(guard) = loaded {
                             opt = Some(Guard { guard })
                         }
@@ -145,8 +145,47 @@ impl<T: 'static> CompareExchange<T, &Arc<T>> for AtomicArc<T> {
         current: Option<C>,
         new: Option<&Arc<T>>,
     ) -> Result<(), Option<Guard<'static, T>>> {
-        let g = new.map(Guard::from);
-        CompareExchange::compare_exchange(self, current, g.as_ref())
+        unsafe {
+            let c = current.map_or(null_mut(), |c| find_inner_ptr(c.into().as_ptr()).cast_mut());
+            let n = new.map_or(null_mut(), |a| a.ptr.as_ptr());
+            if eq(c, n) {
+                return match self.ptr.compare_exchange(c, n, SeqCst, SeqCst) {
+                    Ok(_) => Ok(()),
+                    Err(actual) => {
+                        if let Some(ptr) = NonNull::new(actual) {
+                            let loaded = CTX.with(|ctx| ctx.protect(&self.ptr, ptr, 1));
+                            Err(loaded.map(|guard| Guard { guard }))
+                        } else {
+                            Err(None)
+                        }
+                    }
+                };
+            }
+            if !n.is_null() {
+                ArcInner::increment(n);
+            }
+            match self.ptr.compare_exchange(c, n, SeqCst, SeqCst) {
+                Ok(before) => {
+                    if !before.is_null() {
+                        ArcInner::delayed_decrement(before);
+                    }
+                    Ok(())
+                }
+                Err(actual) => {
+                    if !n.is_null() {
+                        // Undo the speculative increment; the caller still holds `&Arc<T>`,
+                        // so the strong count remains >= 1 and cannot reach 0 here.
+                        (*n).ref_count.fetch_sub(1, Release);
+                    }
+                    if let Some(ptr) = NonNull::new(actual) {
+                        let loaded = CTX.with(|ctx| ctx.protect(&self.ptr, ptr, 1));
+                        Err(loaded.map(|guard| Guard { guard }))
+                    } else {
+                        Err(None)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -311,5 +350,34 @@ mod tests {
         let guard = atomic.load().unwrap();
         assert_eq!(*guard, 42);
         assert_eq!(*arc, 42);
+    }
+
+    #[test]
+    fn test_compare_exchange_same_and_none_arc() {
+        let arc1 = Arc::new(10);
+        let atomic = AtomicArc::new(None);
+
+        // None -> Some(&arc1)
+        assert!(atomic
+            .compare_exchange(None::<&Arc<i32>>, Some(&arc1))
+            .is_ok());
+        assert_eq!(Arc::ref_count(&arc1), 2);
+
+        // Same pointer CAS: Some(&arc1) -> Some(&arc1) should not alter strong count
+        assert!(atomic.compare_exchange(Some(&arc1), Some(&arc1)).is_ok());
+        assert_eq!(Arc::ref_count(&arc1), 2);
+
+        // Failed CAS with Some(&arc2) must undo speculative increment immediately
+        let arc2 = Arc::new(20);
+        assert!(atomic
+            .compare_exchange(None::<&Arc<i32>>, Some(&arc2))
+            .is_err());
+        assert_eq!(Arc::ref_count(&arc2), 1);
+
+        // Some(&arc1) -> None
+        assert!(atomic
+            .compare_exchange(Some(&arc1), None::<&Arc<i32>>)
+            .is_ok());
+        assert!(atomic.load().is_none());
     }
 }
